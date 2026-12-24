@@ -1,0 +1,202 @@
+import blind
+import unittest
+import tempfile
+from unittest.mock import patch
+from pathlib import Path
+import wave
+import review as r
+
+class TestReview(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        data=patch.object(r,'DATA',self.root)
+        data.start()
+        self.addCleanup(data.stop)
+        self.db=r.connect()
+        self.addCleanup(self.db.close)
+        self.audio=self.root/'source.wav'
+        with wave.open(str(self.audio),'wb') as f:
+            f.setparams((1,2,16000,0,'NONE','not compressed'))
+            f.writeframes(bytes(32000))
+        def stub(wav,prefix,model):
+            path=prefix.with_suffix('.srt')
+            path.write_text('00:00 --> 00:01\n<script>unsafe</script>')
+            return path
+        mock=patch.object(r,'transcribe',side_effect=stub)
+        self.transcribe=mock.start()
+        self.addCleanup(mock.stop)
+        self.cid,_=r.ingest(self.db,12,str(self.audio),'https://x.com/example/status/123')
+        self.green=dict(broadcaster=dict(speaker='guest',action='caption',evidence='00:01',alternative='quote',reason='framing',supported=True),
+            context=dict(state='sufficient',reason='full sequence'),title='test',finding='test',color='green',verified=True,
+            date='2026-01-01',counter='alternate',basis='rule',subject='x',body='text',program='test')
+
+    def complete_run(self):
+        token,paths=blind.prepare(self.db,self.cid)
+        ans=dict(start=0,end=1,conclusion='test',evidence='sound',limit='unclear')
+        for path in paths.values():
+            self.assertEqual({f.name for f in Path(path).iterdir()},{'clip.wav','task.md'})
+        blind.record(token,'observe',ans,'one')
+        self.assertFalse((blind.location(token)/'audit.manifest').exists())
+        with self.assertRaises(ValueError):
+            blind.record(token,'assess',ans,'one')
+        audit=blind.record(token,'assess',ans,'two')
+        self.assertEqual(blind.read(audit/'opinions.json'),[ans,ans])
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,self.green|dict(blind_run=token))
+        blind.record(token,'audit',ans,'three')
+        self.green['blind_run']=token
+
+    def test_first_message(self):
+        token,paths=blind.prepare(self.db,self.cid)
+        ans=dict(start=0,end=1,conclusion='test',evidence='sound',limit='unclear')
+        for role,path in paths.items():
+            message=blind.prompt(token,role)
+            self.assertIn(path,message)
+            self.assertNotIn('opinions.json',message)
+            self.assertNotIn('x.com',message)
+            self.assertNotIn(next(p for p in paths.values() if p!=path),message)
+            self.assertIn('task.md, clip.wav',message)
+            self.assertTrue((Path(path)/'task.md').read_text().startswith(blind.boundary(role)))
+            self.assertTrue(message.startswith(blind.boundary(role)))
+        blind.record(token,'observe',ans,'a')
+        audit=blind.record(token,'assess',ans,'b')
+        self.assertIn('opinions.json',blind.prompt(token,'audit'))
+        self.assertTrue((audit/'task.md').read_text().startswith(blind.boundary('audit')))
+
+    def test_stop_locks_run(self):
+        for reason in ('exposed','unavailable'):
+            token,paths=blind.prepare(self.db,self.cid)
+            with self.assertRaisesRegex(ValueError,'Stopped'):
+                blind.record(token,'observe',dict(stop=reason),'one')
+            with self.assertRaisesRegex(ValueError,'Stopped'):
+                blind.prompt(token,'assess')
+            with self.assertRaisesRegex(ValueError,'Stopped'):
+                blind.record(token,'assess',{},'two')
+            self.assertFalse((blind.location(token)/'observe.answer').exists())
+
+    def test_symlink_rejected(self):
+        token,paths=blind.prepare(self.db,self.cid)
+        clip=Path(paths['observe'])/'clip.wav'
+        clip.unlink()
+        clip.symlink_to(Path(paths['assess'])/'clip.wav')
+        with self.assertRaisesRegex(ValueError,'Packet changed'):
+            blind.prompt(token,'observe')
+
+    def test_context_guards(self):
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,self.green)
+        token,paths=blind.prepare(self.db,self.cid)
+        ans=dict(start=0,end=1,conclusion='test',evidence='sound',limit='unclear')
+        for change in [dict(end=2),dict(start=-1),dict(evidence=''),dict(limit='xx '*36),dict(extra=True)]:
+            with self.assertRaises(ValueError):
+                blind.record(token,'assess',ans|change,'two')
+        (Path(paths['observe'])/'source.txt').write_text('leak')
+        with self.assertRaises(ValueError):
+            blind.record(token,'observe',ans,'one')
+        self.complete_run()
+        with self.assertRaises(ValueError):
+            blind.completed(self.green['blind_run'],dict(id=20,digest='other'))
+
+    def test_duplicates(self):
+        for link in ['https://twitter.com/example/status/123?s=20','https://x.com/example/status/456']:
+            self.assertEqual(r.ingest(self.db,12,str(self.audio),link),(self.cid,'known'))
+        self.assertEqual(self.transcribe.call_count,1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM sources').fetchone()[0],2)
+
+    def test_scope_and_conflict(self):
+        for channel in [11,14]:
+            with self.assertRaises(ValueError):
+                r.ingest(self.db,channel,str(self.audio))
+        with self.assertRaises(ValueError):
+            r.source('https://x.com.bad.test/example/status/123')
+
+    def test_submission(self):
+        self.complete_run()
+        with self.assertRaises(ValueError):
+            r.decide(self.db,self.cid,'approved','test')
+        for change in [dict(verified=False),dict(missing='who'),dict(counter=''),dict(body='')]:
+            with self.assertRaises(ValueError):
+                r.review(self.db,self.cid,self.green|change)
+        r.review(self.db,self.cid,self.green)
+        r.decide(self.db,self.cid,'approved','test')
+        r.review(self.db,self.cid,self.green|dict(body='changed'))
+        with self.assertRaises(ValueError):
+            r.decide(self.db,self.cid,'submitted','ref')
+        for state in ['approved','submitted','answered']:
+            r.decide(self.db,self.cid,state,'reference')
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,self.green)
+
+    def test_broadcaster_gate(self):
+        self.complete_run()
+        for update in (dict(broadcaster=None),dict(context=None),
+                       dict(broadcaster=dict(self.green['broadcaster'],supported=False)),
+                       dict(context=dict(state='needed',reason='cut'))):
+            with self.assertRaises(ValueError):
+                r.review(self.db,self.cid,self.green|update)
+
+    def test_screen(self):
+        import screening as sc
+        row=r.case(self.db,self.cid)
+        draft=self.root/row['digest']/'draft.srt'
+        draft.write_text('1\n00:00:00,000 --> 00:00:00,980\nערוץ 14 @person https://x.com/private')
+        token,info=sc.prepare(self.db,self.cid)
+        for role in sc.QUESTIONS:
+            p=sc.load(token)['roles'][role]
+            task=self.root/'screen'/(p['key']+'.md')
+            for value in ('ערוץ 14','@person','https://x.com'):
+                self.assertNotIn(value,task.read_text())
+            a=dict(cue=1,priority='focus' if role=='observe' else 'routine',
+                   finding='<script>test</script>',limit='limit',question='question')
+            task.with_suffix('.json').write_text(r.json.dumps(a))
+            if role=='assess':
+                with self.assertRaises(ValueError):
+                    sc.record(token,role,'observe')
+                with self.assertRaises(ValueError):
+                    sc.publish(self.db,token)
+            sc.record(token,role,role)
+        sc.publish(self.db,token)
+        self.assertIn('disputed',r.case(self.db,self.cid)['review'])
+        self.assertNotIn('<script>test',r.report(self.db).read_text())
+        with self.assertRaises(ValueError):
+            sc.publish(self.db,token)
+        green=dict(self.green,screen_run=token)
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,green)
+        green['human_audio']=dict(confirmed=True,start=0,end=1,heard='test')
+        r.review(self.db,self.cid,green)
+        self.assertEqual(r.case(self.db,self.cid)['color'],'green')
+
+    def test_secondary_coverage(self):
+        self.complete_run()
+        r.review(self.db,self.cid,dict(title='test',color='orange',finding='test',missing='origin',subject_channel=14))
+        self.assertIn('שידור המקור הנבדק · ערוץ 14',r.report(self.db).read_text())
+        self.assertEqual(r.case(self.db,self.cid)['channel'],12)
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,self.green)
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,dict(self.green,subject_channel=14))
+
+    def test_report(self):
+        self.complete_run()
+        out=r.report(self.db).read_text()
+        self.assertIn('דורש שיפוט אנושי',out)
+        self.assertIn('ממתינים לבדיקה ראשונה · 1',out)
+        self.assertIn('<strong>0</strong>דורש שיפוט אנושי',out)
+        self.assertIn('טרם ניתנה המלצה',out)
+        self.assertNotIn('<script>',out)
+        self.assertNotIn('טיוטה להגשה ידנית',out)
+        r.review(self.db,self.cid,self.green)
+        self.assertIn('טיוטה להגשה ידנית',r.report(self.db).read_text())
+        r.review(self.db,self.cid,dict(color='white',title='demo',finding='reason'))
+        self.assertEqual(r.case(self.db,self.cid)['color'],'white')
+
+    def test_failure_recovery(self):
+        import sys
+        url='https://x.com/test/status/777'
+        with patch.object(sys,'argv',['review.py','add','14',url]),patch.object(r,'execute',side_effect=ValueError('offline')):
+            self.assertEqual(r.main(),1)
+        self.assertIn('offline',r.report(self.db).read_text())
+        self.assertEqual(self.db.execute('SELECT count(*) FROM cases').fetchone()[0],1)

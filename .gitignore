@@ -1,0 +1,13 @@
+data/
+__pycache__/
+.DS_Store
+/inbox.txt
+*.wav
+*.mp4
+*.bin
+*.sqlite*
+*.srt
+.env*
+/Retry-Pilot.command
+
+*.swp

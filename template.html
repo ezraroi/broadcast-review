@@ -1,0 +1,29 @@
+<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>בדיקת שידורים</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f5;color:#152e39;font:17px/1.55 Arial,sans-serif}
+main{max-width:880px;margin:40px auto;padding:0 18px}header,small{color:#4a646e;font-size:15px}
+h1{font-size:38px;margin:6px 0 0;letter-spacing:-1px}h2{font-size:24px;line-height:1.25;margin:12px 0}
+h3{font-size:16px;margin:15px 0 3px}p,pre{margin:0 0 12px;white-space:pre-wrap;overflow-wrap:anywhere}
+nav{display:flex;gap:10px;margin:24px 0}nav div,article,aside{border:1px solid #dce5e7;border-top:4px solid var(--mark);border-radius:10px;background:white;padding:22px;margin-bottom:16px}
+nav div{flex:1;padding:12px;margin:0;font-size:15px}strong{display:block;font-size:29px;color:var(--mark)}
+.orange{--mark:#a54a00}.green{--mark:#00734e}.white{--mark:#636e7c}b{color:var(--mark)}
+audio{width:100%;margin:17px 0 0}a{color:#126377}details{padding:10px 0;border-top:1px solid #dde4e6}
+summary{cursor:pointer;overflow-wrap:anywhere;color:#26596c}details[open] summary{margin-bottom:14px}
+aside{--mark:#9b2333}pre{font:15px/1.55 monospace;unicode-bidi:plaintext}
+@media(max-width:520px){main{margin:20px auto;padding:0 10px}nav div{font-size:13px;padding:7px}article{padding:15px}}
+</style><main>
+<style>
+button[data-seek]{font:inherit;background:#edf6f6;border:1px solid #bad5da;color:#164754;border-radius:6px;padding:5px 10px;cursor:pointer;margin-bottom:10px}
+button[data-seek]:hover{background:#daeeee}
+</style>
+<script type="module">
+document.addEventListener('click',event=>{
+ const b=event.target.closest('button[data-seek]');
+ if(!b)return;
+ const player=b.closest('article').querySelector('audio');
+ for(const p of document.querySelectorAll('audio')) if(p!==player)p.pause();
+ player.currentTime=Number(b.dataset.seek);
+ player.play().catch(()=>player.focus());
+});
+</script>

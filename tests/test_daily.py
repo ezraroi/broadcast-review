@@ -1,0 +1,76 @@
+from datetime import datetime,timezone,timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import json
+import unittest
+import context_check
+import daily
+import review
+import morning
+
+
+class DailyTest(unittest.TestCase):
+    def setUp(self):
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data=patch.object(review,'DATA',Path(tmp.name))
+        data.start()
+        self.addCleanup(data.stop)
+        self.db=review.connect()
+        self.addCleanup(self.db.close)
+        self.now=datetime(2026,12,1,21,45,tzinfo=timezone.utc)
+        self.db.execute("INSERT INTO cases(channel,digest,seconds) VALUES(12,'original',15)")
+        self.db.commit()
+
+    def test_resume_and_midnight(self):
+        r=daily.begin(self.db,self.now)
+        self.assertEqual(daily.begin(self.db,self.now+timedelta(minutes=5)),r)
+        start=daily.advance(self.db,r)
+        self.assertEqual(len(start['pending']),15)
+        first=start['pending'][0]['job']
+        records=[[first,'sampled',[['https://x.com/a/status/111','2026-12-01T18:10:00Z','clip',12]]]]
+        jobs=daily.advance(self.db,r,records)['pending']
+        self.assertEqual(len(jobs),14)
+        with patch.object(review,'ingest',return_value=(1,'known')) as add:
+            result=daily.advance(self.db,r,[[j['job'],'complete',[]] for j in jobs])
+            self.assertEqual(result['collection'],'collected')
+            daily.advance(self.db,r)
+            add.assert_called_once()
+        self.assertNotEqual(daily.begin(self.db,self.now+timedelta(minutes=20)),r)
+
+    def test_missing_access(self):
+        r=daily.begin(self.db,self.now)
+        jobs=daily.advance(self.db,r)['pending']
+        summary=daily.advance(self.db,r,[[j['job'],'login',[]] for j in jobs])
+        self.assertEqual(summary['collection'],'partial')
+        self.assertEqual(summary['search_failures'],15)
+        self.assertIsNone(summary['coverage'][12]['posts'])
+
+    def test_context(self):
+        c=dict(state='needed',reason='cut',changes='possible correction',
+               question='What follows?',start=1,end=10,locator='show name')
+        r=dict(title='private',finding='secret',color='orange',missing='gap',context=c)
+        review.review(self.db,1,r)
+        req=context_check.request(self.db,1)
+        self.assertNotIn('secret',str(req))
+        self.assertEqual(morning.briefing(self.db)['queues'],{'context':[1]})
+        with self.assertRaises(ValueError):
+            review.review(self.db,1,dict(r,context=None))
+        with self.assertRaises(ValueError):
+            context_check.resolve(self.db,1,dict(token=req['token'],state='found',source='javascript:bad',time='1',observation='text'))
+        with patch.object(review,'report'):
+            context_check.resolve(self.db,1,dict(token=req['token'],state='unavailable',attempt='archive'))
+            self.assertEqual(morning.briefing(self.db)['queues'],{'blocked':[1]})
+            with self.assertRaises(ValueError):
+                context_check.resolve(self.db,1,dict(token=req['token'],state='unavailable',attempt='archive'))
+            context_check.resolve(self.db,1,dict(token=context_check.request(self.db,1)['token'],state='found',
+                                  source='https://example.com/video',time='01:00',observation='response'))
+        self.assertEqual(morning.briefing(self.db)['queues'],{'reassess':[1]})
+        self.assertEqual(review.case(self.db,1)['color'],'orange')
+
+    def test_archive(self):
+        self.db.execute("INSERT INTO archived_cases VALUES(1,'pilot')")
+        self.assertEqual(morning.briefing(self.db)['cases'],[])
+        self.assertTrue(morning.briefing(self.db,1)['cases'][0]['archived'])
+        self.assertEqual(review.case(self.db,1)['state'],'pending')
