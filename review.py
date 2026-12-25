@@ -141,6 +141,27 @@ def review(db,cid,r):
     import context_check
     prior = json.loads(row['review'])
     context_check.validate(r,row,prior)
+    if 'routine_reason' in r:
+        if ('screen_run' not in r or r['color']!='orange' or not r.get('broadcaster')
+                or not context_check.text(r['routine_reason']) or 'audio_request' in r
+                or r.get('context',{}).get('state') not in ('sufficient','found')
+                or (r['context']['state']=='found' and not r['context'].get('resolution'))
+                or not isinstance(r.get('continuity',{}),dict)
+                or r.get('continuity',{}).get('state') in ('gap','unknown')):
+            raise ValueError('Resolve material questions before marking routine')
+    if 'audio_request' in r:
+        req=r['audio_request']
+        ctx=r.get('context')
+        if ('screen_run' not in r or r['color']!='orange' or row['state']!='pending'
+                or not ctx or not r.get('broadcaster') or not isinstance(req,dict)):
+            raise ValueError('Listening request requires pending screening and editorial checks')
+        resolved=ctx['state']=='sufficient' or (ctx['state']=='found' and ctx.get('resolution'))
+        if not resolved and not context_check.text(req.get('independent_reason')):
+            raise ValueError('Explain why listening is independent of missing context')
+        if (not context_check.text(req.get('changes')) or not context_check.text(r.get('missing'))
+                or any(type(req.get(k)) not in (float,int) for k in ('start','end'))
+                or not 0<=req['start']<req['end']<=row['seconds']):
+            raise ValueError('Specify a listening question, interval and effect on the assessment')
     if r['color']=='green':
         if target!=row['channel'] or json.loads(row['review']).get('subject_channel',row['channel'])!=row['channel']:
             raise ValueError('Link the original broadcast separately before recommending a complaint')
@@ -158,6 +179,7 @@ def review(db,cid,r):
             raise ValueError('Keep screening separate from final review')
         if r['color']=='green':
             screening.check_audio(r['screen_run'],row,r)
+        screening.check_continuity(r,row['seconds'])
     elif r['color']=='green' or 'blind_run' in r:
         import blind
         blind.completed(r.get('blind_run'), row)
@@ -180,7 +202,7 @@ def decide(db,cid,action,note):
 
 PRIORITY={'focus':'האזנה ממוקדת','disputed':'קריאות שונות','unclear':'התמלול לא ברור','routine':'ללא מוקד בולט'}
 
-STAGES = {'screen':'ממתין לבדיקה ראשונה','editorial_review':'בדיקת אחריות המשדר',
+STAGES = {'routine':'ללא מוקד פעיל','continuity':'בירור רציפות השמע','screen':'ממתין לבדיקה ראשונה','editorial_review':'בדיקת אחריות המשדר',
           'context':'איתור הקשר','blocked':'חסר מקור להמשך','reassess':'בדיקת תיעוד נוסף',
           'human':LABELS['orange'],'ready':LABELS['green'],'closed':LABELS['white'],
           'follow_up':'מעקב'}
@@ -197,13 +219,45 @@ def next_step(row,info):
         return 'context' if ctx['state']=='needed' else 'blocked'
     if ctx.get('state')=='found' and not ctx.get('resolution','').strip():
         return 'reassess'
+    if 'screen_run' in info and info.get('continuity',{}).get('state') in ('unknown','gap'):
+        return 'continuity'
     if 'screen_run' in info and not info.get('broadcaster'):
         return 'editorial_review'
+    if 'screen_run' in info and info.get('routine_reason'):
+        return 'routine'
     return 'human'
 
 
-def report(db):
+def audio_scan(row,info,answers):
+    try:
+        import audio_signals
+    except ImportError:
+        return dict(state='unavailable',reason='numpy')
+    try:
+        return audio_signals.inspect(DATA/row['digest']/'audio.wav',row,answers,info)
+    except (OSError, ValueError, EOFError, wave.Error):
+        return dict(state='unavailable',reason='audio_or_timing')
+
+
+def latest_discovery(db):
+    tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'discovery_runs' not in tables:
+        return None
+    if 'daily_runs' in tables:
+        last=db.execute('SELECT id,ends,day FROM discovery_runs JOIN daily_runs ON id=run ORDER BY day DESC LIMIT 1').fetchone()
+    else:
+        last=db.execute('SELECT id,ends,NULL FROM discovery_runs ORDER BY id DESC LIMIT 1').fetchone()
+    if not last:
+        return None
+    from discovery.collect import coverage
+    return dict(run=last[0],ends=last[1],day=last[2],coverage=coverage(db,last[0]))
+
+
+def report(db, snapshot_run=None):
     esc = html.escape
+    discovery=latest_discovery(db)
+    if snapshot_run is not None and (not discovery or not discovery['day'] or discovery['run']!=snapshot_run):
+        raise ValueError('Use the latest daily run for a new snapshot')
     rows = db.execute("SELECT * FROM cases ORDER BY CASE color WHEN 'green' THEN 1 WHEN 'orange' THEN 2 ELSE 3 END,id DESC").fetchall()
     archived={r[0] for r in db.execute('SELECT case_id FROM archived_cases')}
     rows=[r for r in rows if r['id'] not in archived]
@@ -224,7 +278,31 @@ def report(db):
         count = list(stages.values()).count({'green':'ready','orange':'human','white':'closed'}[color])
         page.append(f'<div class="{color}"><strong>{count}</strong>{label}</div>')
     page.append('</nav>')
-    for stage in ('editorial_review','context','blocked','reassess','follow_up'):
+    if snapshot_run is not None:
+        page.append(f'<p>עותק בוקר · {esc(discovery["day"])} · '
+                    '<a href="report.html">למצב העדכני של התיקים</a></p>')
+    if discovery:
+        page.append(f'<h2>כיסוי האיתור · ריצה {discovery["run"]}</h2>'
+                    f'<small>סוף חלון החיפוש <bdi>{esc(discovery["ends"])}</bdi></small>')
+        for channel, stats in discovery['coverage'].items():
+            jobs=stats['searches']
+            page.append(f'<p>ערוץ {channel} · חיפושים מלאים {jobs.get("complete",0)} · '
+                        f'מדגמיים {jobs.get("sampled",0)} · ממתינים {jobs.get("pending",0)} · '
+                        f'כשלי גישה {jobs.get("failed",0)+jobs.get("login",0)} · '
+                        + ('אין תצפיות זמינות' if stats['posts'] is None else
+                           f'פוסטים {stats["posts"]} · תיקים חדשים {stats["new_cases"]} · חסומים {stats["blocked"]}')
+                        + '</p>')
+    else:
+        page.append('<p>אין ריצת איתור מתועדת.</p>')
+    requests=[(row['id'],json.loads(row['review']).get('audio_request')) for row in rows
+              if row['state']=='pending' and row['color']=='orange']
+    requests=[(cid,req) for cid,req in requests if req]
+    if requests:
+        duration=sum(req['end']-req['start'] for _,req in requests)
+        links=' · '.join(f'<a href="#case-{cid}">תיק {cid}</a>' for cid,_ in requests)
+        page.append(f'<h2>בקשות האזנה · {len(requests)}</h2><p>{links}</p>'
+                    f'<p>{duration:.1f} שניות בהשמעה אחת, לפני חזרות וזמן החלטה.</p>')
+    for stage in ('routine','editorial_review','continuity','context','blocked','reassess','follow_up'):
         ids=[cid for cid,v in stages.items() if v==stage]
         if ids:
             links=' · '.join(f'<a href="#case-{i}">{i}</a>' for i in ids)
@@ -257,8 +335,33 @@ def report(db):
         if r.get('screen_run'):
             import screening
             answers=screening.completed(r['screen_run'],row)
+            if r.get('routine_reason'):
+                page.append(f'<p>{esc(r["routine_reason"])}</p>')
+            if c=='orange' and row['state']=='pending' and stages[cid]!='routine':
+                scan=audio_scan(row,r,answers)
+                if scan['state']=='unavailable':
+                    page.append('<aside>סריקת השמע לא הושלמה. בדוק את הכלים, הקובץ והזמנים.</aside>')
+                else:
+                    labels={'silence':'שקט דיגיטלי','low':'ירידת עוצמה','jump':'שינוי חד'}
+                    page.append(f'<details><summary>בדיקת שמע למרכז · {len(scan["events"])} סימונים</summary>'
+                                '<p>הסימונים אינם הוכחת חיתוך. היעדר סימון אינו אישור רציפות.</p>')
+                    for ev in scan['events']:
+                        page.append(f'<button type="button" data-seek="{max(0,ev["start"]-2)}">'
+                                    f'{labels[ev["kind"]]} · {ev["start"]:.3f} שניות</button> ')
+                    page.append('</details>')
+            if r.get('continuity'):
+                ev=r['continuity']
+                page.append(f'<p>רציפות שמע · <bdi>{ev["start"]}–{ev["end"]}</bdi> שניות · '
+                            f'{screening.CONTINUITY[ev["state"]]} · {esc(ev["source"])}</p>'
+                            f'<p>{esc(ev["reason"])}</p>')
             if c=='orange':
-                page.append(f'<h3>{PRIORITY.get(r.get("priority"),"בדיקה")} · השמע טרם אומת</h3>')
+                if 'audio_request' in r and row['state']=='pending':
+                    req=r['audio_request']
+                    page.append(f'<h3>האזנה ממוקדת · <bdi>{req["start"]}–{req["end"]}</bdi> שניות</h3>'
+                                f'<button type="button" data-seek="{req["start"]}" data-end="{req["end"]}">לתחילת הבדיקה</button>'
+                                f'<p>{esc(r["missing"])}</p><p>{esc(req["changes"])}</p>')
+                else:
+                    page.append('<h3>סינון תמלול · השמע טרם אומת</h3>')
             page.append('<p>הזמנים לפי תמלול אוטומטי. לחיצה מתחילה מעט לפני השורה המסומנת.</p>')
             for role,label in [('audit','ביקורת'),('observe','תיאור'),('assess','הערכה')]:
                 times=answers[role]['times']
@@ -272,6 +375,8 @@ def report(db):
                 page.append(f'<h3>{label} · {PRIORITY[a["priority"]]}</h3><p>{esc(a["finding"])}</p><p>{esc(a["limit"])}</p><p>{esc(a["question"])}</p>')
             page.append('</details>')
         for key,label in [('finding','מה מצאנו'),('counter','פרשנות חלופית'),('missing','מה חסר להכרעה'),('basis','הבסיס לבדיקה')]:
+            if key=='missing' and r.get('screen_run') and (r.get('audio_request') or stages[row['id']]=='editorial_review'):
+                continue
             if r.get(key):
                 page.append(f'<h3>{label}</h3><p>{esc(r[key])}</p>')
         if r.get('broadcaster'):
@@ -295,7 +400,7 @@ def report(db):
         if c=='green':
             page.append(f'<details><summary>טיוטה להגשה ידנית</summary><p>טלוויזיה · ערוץ {row["channel"]}</p><h3>הנדון</h3><p>{esc(r["subject"])}</p><h3>תוכן הפנייה</h3><p>{esc(r["body"])}</p><a href="https://www.rashut2.org.il/טופס-פנייה">טופס הנציבות ↗</a></details>')
         draft=(DATA/d/'draft.srt').read_text()
-        page.append(f'<details><summary>תמלול מכונה לא מאומת · {esc(row["engine"])}</summary><pre>{esc(draft)}</pre></details>')
+        page.append(f'<details><summary>תמלול מכונה לא מאומת · {esc(row["engine"] or "לא תועד")}</summary><pre>{esc(draft)}</pre></details>')
         page.append('<details><summary>היסטוריית טיפול</summary>')
         for at,act,note in db.execute('SELECT at,action,note FROM history WHERE case_id=? ORDER BY rowid',(cid,)):
             if act=='review':
@@ -303,6 +408,11 @@ def report(db):
             page.append(f'<p>{at[:16]} · {esc(STATES.get(act,act))} · {esc(note)}</p>')
         page.append('</details></article>')
     page.append('</main></html>')
+    if snapshot_run is not None:
+        prefix=f'morning-{discovery["day"]}-run-{snapshot_run}-'
+        with tempfile.NamedTemporaryFile(mode='w',dir=DATA,prefix=prefix,suffix='.html',delete=False) as out:
+            out.write('\n'.join(page))
+        return Path(out.name)
     target=DATA/'report.html'
     temp=target.with_suffix('.tmp')
     temp.write_text('\n'.join(page))

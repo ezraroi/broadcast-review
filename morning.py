@@ -22,14 +22,28 @@ def briefing(db, cid=None):
         item = {k: row[k] for k in ('id', 'channel', 'state', 'color', 'created')}
         item.update(subject_channel=info.get('subject_channel',row['channel']),title=info.get('title'), needs_review=not info,
                     question=info.get('missing'), seconds=row['seconds'])
+        item['next']=review.next_step(row,info)
+        if 'screen_run' in info and info.get('continuity'):
+            item['continuity']=info['continuity']
         if 'screen_run' in info and row['color']=='orange':
-            item.update(stage='transcript_only',needs_audio=True,priority=info.get('priority'))
+            request=info.get('audio_request') if row['state']=='pending' else None
+            item.update(stage='transcript_only',needs_audio=bool(request),
+                        audio_required_for_green=True,priority=info.get('priority'))
+            if row['state']=='pending' and item['next']!='routine' and row['id'] not in archived:
+                import screening
+                answers=screening.completed(info['screen_run'],row)
+                item['audio_scan']=review.audio_scan(row,info,answers)
+            if request:
+                item['audio_request']=request
+            elif item['next'] not in ('human','continuity') and cid is None:
+                item['question']=info.get('context',{}).get('question') if item['next']=='context' else None
         if cid is not None and row['id'] in archived:
             item['archived']=True
         ctx=info.get('context',{})
         if ctx:
             item['context_state']=ctx['state']
-        item['next']=review.next_step(row,info)
+            if ctx.get('question'):
+                item['context_question']=ctx['question']
         if cid is not None:
             folder = review.DATA / row['digest']
             item.update(review=info, audio=str(folder/'audio.wav'), transcript=str(folder/'draft.srt'),
@@ -41,7 +55,12 @@ def briefing(db, cid=None):
     queue={}
     for item in cases:
         queue.setdefault(item['next'],[]).append(item['id'])
-    return dict(cases=cases, queues=queue, archived_count=len(archived), failures=[dict(x) for x in db.execute('SELECT * FROM attempts')],
+    requested=[item for item in cases if item.get('needs_audio')]
+    listening=dict(ids=[item['id'] for item in requested],
+                   playback_seconds=round(sum(item['audio_request']['end']-item['audio_request']['start']
+                                              for item in requested),3),
+                   scan_failures=[item['id'] for item in cases if item.get('audio_scan',{}).get('state')=='unavailable'])
+    return dict(cases=cases, queues=queue, listening=listening, archived_count=len(archived), failures=[dict(x) for x in db.execute('SELECT * FROM attempts')],
                 report=str(review.DATA/'report.html'))
 
 
@@ -51,6 +70,7 @@ def main():
     group=parser.add_mutually_exclusive_group()
     group.add_argument('--run',action='store_true')
     group.add_argument('--case',type=int)
+    group.add_argument('--snapshot',type=int,metavar='RUN')
     args=parser.parse_args()
     path=review.DATA/'cases.sqlite'
     if not path.is_file():
@@ -70,14 +90,14 @@ def main():
         code=p.returncode
         result.update(input_lines=count, batch_ok=(code==0),
                       added=[x[0] for x in db.execute('SELECT id FROM cases') if x[0] not in before])
-    if args.case is None and db.execute("SELECT 1 FROM sqlite_master WHERE name='discovery_runs'").fetchone():
-        from discovery.collect import coverage
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_runs'").fetchone():
-            last=db.execute('SELECT id,ends FROM discovery_runs JOIN daily_runs ON id=run ORDER BY id DESC LIMIT 1').fetchone()
-        else:
-            last=db.execute('SELECT id,ends FROM discovery_runs ORDER BY id DESC LIMIT 1').fetchone()
-        if last:
-            result['discovery']=dict(run=last[0],ends=last[1],coverage=coverage(db,last[0]))
+    if args.snapshot is not None:
+        db.execute('BEGIN')
+    if args.case is None:
+        discovery=review.latest_discovery(db)
+        if discovery:
+            result['discovery']=discovery
+    if args.snapshot is not None:
+        result['snapshot']=str(review.report(db,snapshot_run=args.snapshot))
     result.update(briefing(db,args.case))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     db.close()

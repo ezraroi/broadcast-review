@@ -137,6 +137,16 @@ class TestReview(unittest.TestCase):
             with self.assertRaises(ValueError):
                 r.review(self.db,self.cid,self.green|update)
 
+    def test_continuity_evidence(self):
+        from screening import check_continuity
+        evidence=dict(state='continuous',start=2,end=3,source='local',reason='checked word')
+        review=dict(color='orange',audio_request=dict(start=1,end=4))
+        for field, value in [('source',' '),('reason',''),('state',[]),('state','available'),
+                             ('start',False),('start',0),('end',5),('end',2),('end',float('nan'))]:
+            with self.subTest(field=field,value=value), self.assertRaises(ValueError):
+                check_continuity(dict(review,continuity={**evidence,field:value}), 6)
+        check_continuity(dict(review,continuity=evidence), 6)
+
     def test_screen(self):
         import screening as sc
         row=r.case(self.db,self.cid)
@@ -162,10 +172,62 @@ class TestReview(unittest.TestCase):
         self.assertNotIn('<script>test',r.report(self.db).read_text())
         with self.assertRaises(ValueError):
             sc.publish(self.db,token)
+        import morning
+        item=morning.briefing(self.db)['cases'][0]
+        self.assertFalse(item['needs_audio'])
+        self.assertTrue(item['audio_required_for_green'])
+        self.assertIsNone(item['question'])
+        orange=r.json.loads(r.case(self.db,self.cid)['review'])
+        orange['audio_request']=dict(start=0,end=1,changes='speaker')
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,orange)
+        orange.update(broadcaster=self.green['broadcaster'],context=self.green['context'])
+        with self.assertRaisesRegex(ValueError,'continuity'):
+            r.review(self.db,self.cid,orange)
+        ev=dict(state='unknown',start=0.4,end=0.6,source='<test>',reason='only image is continuous')
+        orange['continuity']=ev
+        for state in ('unknown','gap'):
+            ev['state']=state
+            with self.assertRaisesRegex(ValueError,'continuous decisive'):
+                r.review(self.db,self.cid,orange)
+            pending=orange.copy()
+            del pending['audio_request']
+            r.review(self.db,self.cid,pending)
+            item=morning.briefing(self.db)['cases'][0]
+            self.assertEqual(item['next'],'continuity')
+            self.assertFalse(item['needs_audio'])
+            self.assertEqual(item['continuity'],ev)
+            self.assertIn('&lt;test&gt;',r.report(self.db).read_text())
+        ev.update(state='continuous',reason='direct check in interval')
+        r.review(self.db,self.cid,orange)
+        self.assertTrue(morning.briefing(self.db)['cases'][0]['needs_audio'])
+        self.assertIn('לתחילת הבדיקה',r.report(self.db).read_text())
+        orange['audio_request']['end']=2
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,orange)
+        orange['audio_request']['end']=1
+        orange['context']=dict(state='needed',reason='cut',question='continuation?',locator='studio',
+                               changes='response',start=0,end=1)
+        with self.assertRaises(ValueError):
+            r.review(self.db,self.cid,orange)
+        orange['audio_request']['independent_reason']='separate statement'
+        r.review(self.db,self.cid,orange)
+        item=morning.briefing(self.db)['cases'][0]
+        self.assertEqual(item['next'],'context')
+        self.assertTrue(item['needs_audio'])
+        self.assertEqual(item['context_question'],'continuation?')
         green=dict(self.green,screen_run=token)
+        green['context']=dict(green['context'],resolution='complete')
         with self.assertRaises(ValueError):
             r.review(self.db,self.cid,green)
         green['human_audio']=dict(confirmed=True,start=0,end=1,heard='test')
+        with self.assertRaisesRegex(ValueError,'continuity'):
+            r.review(self.db,self.cid,green)
+        green['continuity']=ev
+        green['human_audio']['end']=0.5
+        with self.assertRaisesRegex(ValueError,'continuous decisive'):
+            r.review(self.db,self.cid,green)
+        green['human_audio']['end']=1
         r.review(self.db,self.cid,green)
         self.assertEqual(r.case(self.db,self.cid)['color'],'green')
 

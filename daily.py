@@ -21,6 +21,11 @@ def doctor():
     for name in ('cases.sqlite','ggml-small.bin'):
         f=review.DATA/name
         status[name]=f.is_file() and f.stat().st_size>0
+    try:
+        import audio_signals
+        status['audio_signals']=True
+    except ImportError:
+        status['audio_signals']=False
     status['inbox']=(review.ROOT/'inbox.txt').is_file()
     for hostname in ('api.x.com','video.twimg.com'):
         try:

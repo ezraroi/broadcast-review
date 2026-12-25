@@ -23,6 +23,13 @@ document.addEventListener('click',event=>{
  if(!b)return;
  const player=b.closest('article').querySelector('audio');
  for(const p of document.querySelectorAll('audio')) if(p!==player)p.pause();
+ player.ontimeupdate=null;
+ if(b.dataset.end){
+   const end=Number(b.dataset.end);
+   player.ontimeupdate=()=>{
+     if(player.currentTime>=end){player.pause();player.ontimeupdate=null}
+   };
+ }
  player.currentTime=Number(b.dataset.seek);
  player.play().catch(()=>player.focus());
 });

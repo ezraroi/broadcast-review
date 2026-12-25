@@ -118,6 +118,31 @@ def completed(run,row):
     return answers
 
 
+CONTINUITY = {'continuous':'רציף', 'gap':'חסר שמע', 'unknown':'טרם הוברר'}
+
+def check_continuity(r, seconds):
+    """Validate the recorded basis, never infer continuity from a playable file."""
+    green = r['color'] == 'green'
+    window = r.get('human_audio') if green else r.get('audio_request')
+    if not green and window is None and 'continuity' not in r:
+        return
+    evidence = r.get('continuity')
+    if (not isinstance(evidence, dict) or not isinstance(evidence.get('state'), str)
+            or evidence['state'] not in CONTINUITY):
+        raise ValueError('Document audio continuity at the decisive interval')
+    start, end = evidence.get('start'), evidence.get('end')
+    if any(type(t) not in (int, float) for t in (start, end)) or not 0 <= start < end <= seconds:
+        raise ValueError('Invalid decisive interval')
+    for key in ('source', 'reason'):
+        value = evidence.get(key)
+        if not isinstance(value, str) or not 0 < len(value.strip()) <= 700:
+            raise ValueError('Identify the source and basis for continuity')
+    if green or window is not None:
+        # The request or confirmation has already passed its own interval checks.
+        if evidence['state'] != 'continuous' or not window['start'] <= start < end <= window['end']:
+            raise ValueError('Listening must cover the continuous decisive interval')
+
+
 def check_audio(run,row,r):
     import wave
     prior=json.loads(row['review'])
