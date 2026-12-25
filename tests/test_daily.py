@@ -79,3 +79,25 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(morning.briefing(self.db)['cases'],[])
         self.assertTrue(morning.briefing(self.db,1)['cases'][0]['archived'])
         self.assertEqual(review.case(self.db,1)['state'],'pending')
+
+    def test_cycle_counts_recovery_once_across_restarts(self):
+        run=daily.begin(self.db,self.now)
+        jobs=daily.advance(self.db,run)['pending']
+        stamp='2026-12-01T18:10:00Z'
+        hits=[[f'https://x.com/a/status/{n}',stamp,'clip',12] for n in (111,112)]
+        records=[[j['job'],'complete',hits if i==0 else []] for i,j in enumerate(jobs)]
+        with patch.object(review,'ingest',side_effect=ValueError('offline')):
+            self.assertEqual(daily.advance(self.db,run,records)['collection'],'partial')
+        with self.db:
+            self.db.execute("INSERT INTO cases(channel,digest,seconds) VALUES(12,'recovered',15)")
+            self.db.execute("INSERT INTO cases(channel,digest,seconds) VALUES(14,'manual',5)")
+        self.assertEqual(run,daily.begin(self.db,self.now))
+        with patch.object(review,'ingest',return_value=(2,'known')):
+            result=daily.advance(self.db,run)
+        self.assertEqual(result['coverage'][12]['new_cases'],1)
+        self.assertEqual(result['coverage'][12]['duplicates'],1)
+        self.assertEqual(review.latest_discovery(self.db)['added_this_cycle'],[2,3])
+        next_run=daily.begin(self.db,self.now+timedelta(days=1))
+        self.db.execute("INSERT INTO cases(channel,digest,seconds) VALUES(14,'later',5)")
+        self.assertEqual(daily.collect.cycle_additions(self.db,run),[2,3])
+        self.assertEqual(daily.collect.cycle_additions(self.db,next_run),[4])

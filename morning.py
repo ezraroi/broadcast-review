@@ -27,10 +27,12 @@ def briefing(db, cid=None):
             item['continuity']=info['continuity']
         if 'screen_run' in info and row['color']=='orange':
             request=info.get('audio_request') if row['state']=='pending' else None
-            item.update(stage='transcript_only',needs_audio=bool(request),
+            import screening
+            confirmed=screening.confirmed_window(row,info) is not None
+            item.update(stage='audio_confirmed' if confirmed else 'transcript_only',
+                        human_audio_confirmed=confirmed,needs_audio=bool(request),
                         audio_required_for_green=True,priority=info.get('priority'))
             if row['state']=='pending' and item['next']!='routine' and row['id'] not in archived:
-                import screening
                 answers=screening.completed(info['screen_run'],row)
                 item['audio_scan']=review.audio_scan(row,info,answers)
             if request:

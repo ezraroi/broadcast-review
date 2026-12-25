@@ -7,6 +7,7 @@ import re
 import secrets
 from pathlib import Path
 import review
+import wave
 
 QUESTIONS = {
     'observe':'מה מתואר בטקסט ומה אפשר לייחס בביטחון לדוברים, אם בכלל?',
@@ -144,7 +145,6 @@ def check_continuity(r, seconds):
 
 
 def check_audio(run,row,r):
-    import wave
     prior=json.loads(row['review'])
     if prior.get('screen_run')!=run:
         raise ValueError('Publish screening before audio confirmation')
@@ -159,6 +159,18 @@ def check_audio(run,row,r):
     with wave.open(str(review.DATA/row['digest']/'audio.wav')) as audio:
         if hashlib.sha256(audio.readframes(audio.getnframes())).hexdigest()!=row['digest']:
             raise ValueError('Audio changed')
+
+
+def confirmed_window(row, info):
+    """Display confirmation only while it covers the current decisive audio."""
+    if not info.get('human_audio') or info.get('audio_request'):
+        return None
+    try:
+        check_audio(info['screen_run'],row,info)
+        check_continuity(dict(info,color='green'),row['seconds'])
+    except (ValueError, OSError, EOFError, wave.Error):
+        return None
+    return info['human_audio']
 
 
 def publish(db,run):

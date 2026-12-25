@@ -231,6 +231,17 @@ class TestReview(unittest.TestCase):
         green['human_audio']['end']=0.5
         with self.assertRaisesRegex(ValueError,'continuous decisive'):
             r.review(self.db,self.cid,green)
+        checked=dict(orange,human_audio=dict(green['human_audio'],heard='<heard>'))
+        del checked['audio_request']
+        r.review(self.db,self.cid,checked)
+        self.assertFalse(morning.briefing(self.db)['cases'][0]['human_audio_confirmed'])
+        checked['human_audio']['end']=1
+        r.review(self.db,self.cid,checked)
+        self.assertTrue(morning.briefing(self.db)['cases'][0]['human_audio_confirmed'])
+        page=r.report(self.db).read_text()
+        self.assertIn('אימות שמע אנושי',page)
+        self.assertIn('&lt;heard&gt;',page)
+        self.assertNotIn('השמע טרם אומת',page)
         green['human_audio']['end']=1
         r.review(self.db,self.cid,green)
         self.assertEqual(r.case(self.db,self.cid)['color'],'green')
@@ -266,3 +277,40 @@ class TestReview(unittest.TestCase):
             self.assertEqual(r.main(),1)
         self.assertIn('offline',r.report(self.db).read_text())
         self.assertEqual(self.db.execute('SELECT count(*) FROM cases').fetchone()[0],1)
+
+    def test_diagnostics_are_not_transcript(self):
+        import sys
+        r.execute([sys.executable,'-c','import os; os.write(2,bytes([255]))'])
+        with self.assertRaisesRegex(ValueError,'failed'):
+            r.execute([sys.executable,'-c','import sys; sys.exit(1)'])
+
+    def test_remote_retry_and_same_post(self):
+        import shutil
+        url='https://x.com/test/status/234'
+        calls=[]
+        def execute(args):
+            if args[0]=='yt-dlp':
+                calls.append((args[-1],args[args.index('-f')+1]))
+                shutil.copy(self.audio,args[args.index('-o')+1].replace('%(ext)s','wav'))
+            else:
+                shutil.copy(self.audio,args[-1])
+        transcript=self.root/'retry.srt'
+        transcript.write_text('1\n00:00:00,000 --> 00:00:01,000\ntest\n')
+        with patch.object(r,'execute',side_effect=execute),patch.object(r,'transcribe',side_effect=[ValueError('bad srt'),transcript]) as transcribe:
+            with wave.open(str(self.audio),'wb') as f:
+                f.setparams((1,2,16000,0,'NONE','not compressed'))
+                f.writeframes(b'ab'*16000)
+            cid,state=r.ingest(self.db,12,url)
+            self.assertEqual(state,'added')
+            self.assertEqual(transcribe.call_count,2)
+            self.assertEqual(r.ingest(self.db,12,url),(cid,'known'))
+            self.assertEqual(calls,[(url,'bestaudio/best'),(url,'best.2')])
+
+    def test_submitted_report_has_no_submission_link(self):
+        self.complete_run()
+        r.review(self.db,self.cid,self.green)
+        r.decide(self.db,self.cid,'approved','test')
+        r.decide(self.db,self.cid,'submitted','test')
+        page=r.report(self.db).read_text()
+        self.assertIn('הנוסח שאושר לפני ההגשה',page)
+        self.assertNotIn('טופס הנציבות',page)

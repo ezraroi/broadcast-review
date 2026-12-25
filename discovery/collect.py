@@ -127,6 +127,22 @@ def _store(db,run,records):
                 raise ValueError('Invalid classification')
             db.execute('INSERT OR IGNORE INTO discovery_hits VALUES(?,?,?,?,?,?,?)',
                        (run,job,key,link,when.isoformat(),kind,extra[0] if extra else None))
+
+
+def cycle_additions(db,run):
+    """All new IDs including inbox and manual recoveries. Old runs lack a baseline."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_baselines'").fetchone():
+        return None
+    bounds=db.execute("""SELECT last_id,(SELECT last_id FROM daily_baselines
+                       WHERE run>? ORDER BY run LIMIT 1) FROM daily_baselines WHERE run=?""",
+                      (run,run)).fetchone()
+    if bounds is None:
+        return None
+    lower,upper=bounds
+    return [r[0] for r in db.execute("""SELECT id FROM cases WHERE id>?
+             AND (? IS NULL OR id<=?) ORDER BY id""",(lower,upper,upper))]
+
+
 def ingest(db,run):
     if db.execute("SELECT 1 FROM discovery_search WHERE run=? AND state='pending'",(run,)).fetchone():
         raise ValueError("Finish all search jobs before ingest")
@@ -143,7 +159,7 @@ def ingest(db,run):
             try:
                 print('Processing',ch,post,file=sys.stderr,flush=True)
                 cid,state = review.ingest(db,ch,url)
-            except (ValueError,OSError,wave.Error,subprocess.TimeoutExpired) as exc:
+            except (ValueError,OSError,EOFError,wave.Error,subprocess.TimeoutExpired) as exc:
                 state = 'failed'
                 reason = 'DNS resolution failed' if 'Failed to resolve' in str(exc) else type(exc).__name__
                 print(post,reason,file=sys.stderr,flush=True)
@@ -153,6 +169,7 @@ def ingest(db,run):
 
 def coverage(db,run):
     summary = {}
+    added=cycle_additions(db,run)
     for ch in CHANNELS:
         jobs = dict(db.execute('SELECT state,count(*) FROM discovery_search WHERE run=? AND channel=? GROUP BY state',(run,ch)))
         row = db.execute("""SELECT count(distinct post) posts,
@@ -164,6 +181,14 @@ def coverage(db,run):
           count(distinct CASE WHEN kind='clip' AND r.state IN ('failed','conflict') THEN post END) blocked
           FROM discovery_hits JOIN discovery_search USING(run,job)
           LEFT JOIN discovery_results r USING(run,post) WHERE run=? AND coalesce(broadcast,channel)=?""",(run,ch)).fetchone()
+        if added is not None:
+            # A case recovered via add --origin will be "known" on the next ingest.
+            linked={tuple(r) for r in db.execute("""SELECT DISTINCT cid,post FROM discovery_results
+                    JOIN discovery_hits USING(run,post) WHERE run=? AND broadcast=? AND kind='clip'
+                    AND state IN ('added','known')""",(run,ch))}
+            row=dict(row)
+            row['new_cases']=len({cid for cid,post in linked}.intersection(added))
+            row['duplicates']=len(linked)-row['new_cases']
         observed = row["posts"] or jobs.get("complete",0)+jobs.get("sampled",0)
         summary[ch] = dict(row if observed else {k:None for k in row.keys()}, searches=jobs,
                            complete=bool(jobs) and set(jobs)=={"complete"})

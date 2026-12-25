@@ -39,6 +39,7 @@ def doctor():
 def begin(db,now):
     collect.init(db)
     db.execute('CREATE TABLE IF NOT EXISTS daily_runs(day TEXT PRIMARY KEY, run INTEGER UNIQUE REFERENCES discovery_runs)')
+    db.execute('CREATE TABLE IF NOT EXISTS daily_baselines(run INTEGER PRIMARY KEY REFERENCES discovery_runs, last_id INTEGER NOT NULL)')
     day=now.astimezone(ZoneInfo('Asia/Jerusalem')).date().isoformat()
     old=db.execute('SELECT run FROM daily_runs WHERE day=?',(day,)).fetchone()
     if old:
@@ -49,6 +50,7 @@ def begin(db,now):
     run=collect.plan(db,now.astimezone(timezone.utc).replace(microsecond=0),json.loads(config.read_text()))
     with db:
         db.execute('INSERT INTO daily_runs VALUES(?,?)',(day,run))
+        db.execute('INSERT INTO daily_baselines SELECT ?,coalesce(max(id),0) FROM cases',(run,))
     return run
 
 
@@ -97,6 +99,7 @@ def main():
                           stdout=sys.stderr)
     summary.update(morning.briefing(db))
     summary['added_this_call']=[r[0] for r in db.execute('SELECT id FROM cases') if r[0] not in before]
+    summary['added_this_cycle']=collect.cycle_additions(db,run)
     summary['inbox_ok']=manual.returncode==0
     print(json.dumps(summary,ensure_ascii=False,indent=2))
     return int(manual.returncode!=0 or summary['collection']=='partial')

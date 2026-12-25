@@ -54,9 +54,9 @@ def source(url):
     return m[2], 'https://x.com/'+m[1]+'/status/'+m[2]
 
 def execute(args):
-    r = subprocess.run(args, capture_output=True, text=True, timeout=900)
+    r = subprocess.run(args, capture_output=True, timeout=900)
     if r.returncode:
-        raise ValueError(str(args[0])+' '+(r.stderr.strip() or 'failed')[-380:])
+        raise ValueError(str(args[0])+' '+(r.stderr.decode('utf-8', errors='replace').strip() or 'failed')[-380:])
 
 def transcribe(wav, prefix, model):
     execute(['whisper-cli','-ng','-m',model,'-l','he','-f',wav,'-osrt','-of',prefix])
@@ -64,6 +64,25 @@ def transcribe(wav, prefix, model):
     if '-->' not in out.read_text():
         raise ValueError('No speech recognized')
     return out
+
+def prepare_audio(location,tmp,url,selector):
+    if selector:
+        execute(['yt-dlp','--ignore-config','--no-playlist','--no-progress','--retries','1',
+                 '--socket-timeout','15','-f',selector,'-o',str(tmp/'clip.%(ext)s'),url])
+        media, = list(tmp.glob('clip.*'))
+    else:
+        media = Path(location).expanduser().resolve()
+    if not media.is_file():
+        raise ValueError('Missing media file')
+    wav = tmp/'audio.wav'
+    execute(['ffmpeg','-nostdin','-v','error','-protocol_whitelist','file,pipe','-i',media,
+             '-map','0:a:0','-t','601','-ac','1','-ar','16000','-c:a','pcm_s16le',wav])
+    with wave.open(str(wav)) as f:
+        seconds = f.getnframes()/f.getframerate()
+        if not 0 < seconds <= 600:
+            raise ValueError('Choose a clip up to 10 minutes')
+        digest = hashlib.sha256(f.readframes(f.getnframes())).hexdigest()
+    return wav,digest,seconds
 
 def ingest(db,channel,location,origin='',model=None):
     if channel not in (12,13,14):
@@ -80,28 +99,32 @@ def ingest(db,channel,location,origin='',model=None):
     model = model or DATA/'ggml-small.bin'
     with tempfile.TemporaryDirectory(dir=DATA) as name:
         tmp = Path(name)
-        media = Path(location).expanduser().resolve()
-        if remote:
-            execute(['yt-dlp','--ignore-config','--no-playlist','--no-progress','--retries','1',
-                     '--socket-timeout','15','-f','bestaudio/best','-o',str(tmp/'clip.%(ext)s'),url])
-            media, = list(tmp.glob('clip.*'))
-        if not media.is_file():
-            raise ValueError('Missing media file')
-        wav = tmp/'audio.wav'
-        execute(['ffmpeg','-nostdin','-v','error','-protocol_whitelist','file,pipe','-i',media,
-                 '-map','0:a:0','-t','601','-ac','1','-ar','16000','-c:a','pcm_s16le',wav])
-        with wave.open(str(wav)) as f:
-            seconds = f.getnframes()/f.getframerate()
-            if not 0 < seconds <= 600:
-                raise ValueError('Choose a clip up to 10 minutes')
-            digest = hashlib.sha256(f.readframes(f.getnframes())).hexdigest()
-        if not url:
-            key = 'audio:'+digest
-        old = db.execute('SELECT id,channel FROM cases WHERE digest=?',(digest,)).fetchone()
-        if old and old['channel'] != channel:
-            raise ValueError('Identical audio on another channel. Check broadcast attribution.')
-        if not old:
-            srt = transcribe(wav,tmp/'draft',model)
+        # Keep downloads and transcripts from the two renditions isolated.
+        formats = ('bestaudio/best','best.2') if remote else (None,)
+        for index,selector in enumerate(formats):
+            attempt=tmp/str(index)
+            attempt.mkdir()
+            try:
+                wav,digest,seconds=prepare_audio(location,attempt,url,selector)
+            except (ValueError, wave.Error, EOFError, subprocess.TimeoutExpired):
+                if index+1==len(formats):
+                    raise
+                print('Retrying alternate media format',file=sys.stderr)
+                continue
+            if not url:
+                key = 'audio:'+digest
+            old = db.execute('SELECT id,channel FROM cases WHERE digest=?',(digest,)).fetchone()
+            if old and old['channel'] != channel:
+                raise ValueError('Identical audio on another channel. Check broadcast attribution.')
+            if not old:
+                try:
+                    srt = transcribe(wav,attempt/'draft',model)
+                except (ValueError, subprocess.TimeoutExpired):
+                    if index+1==len(formats):
+                        raise
+                    print('Retrying transcription with alternate media format',file=sys.stderr)
+                    continue
+            break
         with db:
             if old:
                 cid = old['id']
@@ -249,10 +272,10 @@ def latest_discovery(db):
         last=db.execute('SELECT id,ends,NULL FROM discovery_runs ORDER BY id DESC LIMIT 1').fetchone()
     if not last:
         return None
-    from discovery.collect import coverage
+    from discovery.collect import coverage,cycle_additions
     from discovery import measure
     return dict(run=last[0],ends=last[1],day=last[2],coverage=coverage(db,last[0]),
-                depth=measure.summary(db,last[0]))
+                depth=measure.summary(db,last[0]),added_this_cycle=cycle_additions(db,last[0]))
 
 
 def report(db, snapshot_run=None):
@@ -286,6 +309,10 @@ def report(db, snapshot_run=None):
     if discovery:
         page.append(f'<h2>כיסוי האיתור · ריצה {discovery["run"]}</h2>'
                     f'<small>סוף חלון החיפוש <bdi>{esc(discovery["ends"])}</bdi></small>')
+        added=discovery['added_this_cycle']
+        if added is not None:
+            links=' · '.join(f'<a href="#case-{cid}">{cid}</a>' for cid in added)
+            page.append(f'<p>תיקים שנוספו מתחילת המחזור כולל התיבה ושחזור · {len(added)}　{links}</p>')
         for channel, stats in discovery['coverage'].items():
             jobs=stats['searches']
             page.append(f'<p>ערוץ {channel} · חיפושים מלאים {jobs.get("complete",0)} · '
@@ -358,7 +385,11 @@ def report(db, snapshot_run=None):
                 page.append(f'<p>רציפות שמע · <bdi>{ev["start"]}–{ev["end"]}</bdi> שניות · '
                             f'{screening.CONTINUITY[ev["state"]]} · {esc(ev["source"])}</p>'
                             f'<p>{esc(ev["reason"])}</p>')
-            if c=='orange':
+            confirmation=screening.confirmed_window(row,r)
+            if confirmation:
+                page.append(f'<h3>אימות שמע אנושי · <bdi>{confirmation["start"]}–{confirmation["end"]}</bdi> שניות</h3>'
+                            f'<p>{esc(confirmation["heard"])}</p>')
+            elif c=='orange':
                 if 'audio_request' in r and row['state']=='pending':
                     req=r['audio_request']
                     page.append(f'<h3>האזנה ממוקדת · <bdi>{req["start"]}–{req["end"]}</bdi> שניות</h3>'
@@ -402,7 +433,12 @@ def report(db, snapshot_run=None):
                 page.append(f'<h3>{role} · <bdi>{a["start"]}–{a["end"]}</bdi> שניות</h3><p>{esc(a["conclusion"])}</p><p>{esc(a["evidence"])}</p><small>{esc(a["limit"])}</small>')
             page.append('</details>')
         if c=='green':
-            page.append(f'<details><summary>טיוטה להגשה ידנית</summary><p>טלוויזיה · ערוץ {row["channel"]}</p><h3>הנדון</h3><p>{esc(r["subject"])}</p><h3>תוכן הפנייה</h3><p>{esc(r["body"])}</p><a href="https://www.rashut2.org.il/טופס-פנייה">טופס הנציבות ↗</a></details>')
+            sent=row['state'] in ('submitted','answered')
+            label='הנוסח שאושר לפני ההגשה' if sent else 'טיוטה להגשה ידנית'
+            page.append(f'<details><summary>{label}</summary><p>טלוויזיה · ערוץ {row["channel"]}</p><h3>הנדון</h3><p>{esc(r["subject"])}</p><h3>תוכן הפנייה</h3><p>{esc(r["body"])}</p>')
+            if not sent:
+                page.append('<a href="https://www.rashut2.org.il/טופס-פנייה">טופס הנציבות ↗</a>')
+            page.append('</details>')
         draft=(DATA/d/'draft.srt').read_text()
         page.append(f'<details><summary>תמלול מכונה לא מאומת · {esc(row["engine"] or "לא תועד")}</summary><pre>{esc(draft)}</pre></details>')
         page.append('<details><summary>היסטוריית טיפול</summary>')
@@ -464,7 +500,7 @@ def main():
                 print(ch,ingest(db,ch,loc,origin,args.model),flush=True)
                 with db:
                     db.execute('DELETE FROM attempts WHERE source=?',(key,))
-            except (OSError,ValueError,subprocess.TimeoutExpired,wave.Error) as ex:
+            except (OSError,ValueError,EOFError,subprocess.TimeoutExpired,wave.Error) as ex:
                 errors+=1
                 print(ch,key,str(ex),file=sys.stderr)
                 with db:
