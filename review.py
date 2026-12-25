@@ -250,7 +250,9 @@ def latest_discovery(db):
     if not last:
         return None
     from discovery.collect import coverage
-    return dict(run=last[0],ends=last[1],day=last[2],coverage=coverage(db,last[0]))
+    from discovery import measure
+    return dict(run=last[0],ends=last[1],day=last[2],coverage=coverage(db,last[0]),
+                depth=measure.summary(db,last[0]))
 
 
 def report(db, snapshot_run=None):
@@ -292,6 +294,8 @@ def report(db, snapshot_run=None):
                         + ('אין תצפיות זמינות' if stats['posts'] is None else
                            f'פוסטים {stats["posts"]} · תיקים חדשים {stats["new_cases"]} · חסומים {stats["blocked"]}')
                         + '</p>')
+        from discovery import measure
+        page.append(measure.render(discovery['depth']))
     else:
         page.append('<p>אין ריצת איתור מתועדת.</p>')
     requests=[(row['id'],json.loads(row['review']).get('audio_request')) for row in rows

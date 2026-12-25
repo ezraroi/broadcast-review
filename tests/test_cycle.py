@@ -37,6 +37,17 @@ class CycleTest(unittest.TestCase):
         with self.db:
             self.db.execute('INSERT INTO cases(channel,digest,seconds) VALUES(13,?,2)',(digest,))
 
+    def test_inherited_stop(self):
+        token,_=screening.prepare(self.db,1)
+        role=next(iter(screening.QUESTIONS))
+        key=screening.load(token)['roles'][role]['key']
+        answer=dict(stop='inherited_context')
+        (self.root/'screen'/(key+'.json')).write_text(json.dumps(answer))
+        with self.assertRaisesRegex(ValueError,'Stopped'):
+            screening.record(token,role,'worker')
+        self.assertEqual(screening.load(token)['stop']['response'],answer)
+        self.assertFalse(screening.load(token)['answers'])
+
     def publish(self):
         token,_ = screening.prepare(self.db,1)
         for role in screening.QUESTIONS:

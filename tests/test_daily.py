@@ -54,6 +54,11 @@ class DailyTest(unittest.TestCase):
         review.review(self.db,1,r)
         req=context_check.request(self.db,1)
         self.assertNotIn('secret',str(req))
+        message=context_check.prompt(self.db,1)
+        self.assertIn('source_lookup.py',message)
+        self.assertIn(req['token'],message)
+        for private in ('secret','possible correction','private','gap'):
+            self.assertNotIn(private,message)
         self.assertEqual(morning.briefing(self.db)['queues'],{'context':[1]})
         with self.assertRaises(ValueError):
             review.review(self.db,1,dict(r,context=None))

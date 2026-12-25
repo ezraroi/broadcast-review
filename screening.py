@@ -88,7 +88,7 @@ def record(run,role,worker):
         raise ValueError('Transcript changed')
     cues=parse(raw)
     a=json.loads(response.read_text())
-    if a in ({'stop':'exposed'},{'stop':'unavailable'}):
+    if isinstance(a,dict) and 'stop' in a:
         info['stop']=dict(role=role,worker=worker,response=a)
         save(run,info)
         raise ValueError('Stopped')

@@ -9,12 +9,14 @@ import subprocess
 import wave
 import sys
 import review
+from discovery import measure
 
 CHANNELS = (12, 13, 14)
 TERMS = ('', 'אמר בשידור', 'הטעיה', 'הסתה', 'התנצלות')
 
 
 def init(db):
+    measure.init(db)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS discovery_runs(id INTEGER PRIMARY KEY, ends TEXT);
     CREATE TABLE IF NOT EXISTS discovery_search(
@@ -53,33 +55,78 @@ def plan(db, end, accounts):
     return run
 
 
-def record(db, run, records):
-    end = datetime.fromisoformat(db.execute('SELECT ends FROM discovery_runs WHERE id=?',(run,)).fetchone()[0])
+def record(db,run,records):
+    # Old fixtures and local callers can still replay unmeasured observations.
     with db:
-        for job,state,hits in records:
-            if state not in ('sampled','complete','failed','login') or (hits and state in ('failed','login')):
-                raise ValueError('Invalid search status')
-            if db.execute("SELECT 1 FROM discovery_results WHERE run=?",(run,)).fetchone():
-                raise ValueError("Ingest already started. Use a new run")
-            if not db.execute("""UPDATE discovery_search SET state=? WHERE run=? AND job=?
-                              AND state IN ('pending','failed','login')""",(state,run,job)).rowcount:
-                raise ValueError('Unknown or completed job')
-            for url,stamp,kind,*extra in hits:
-                if kind=='clip':
-                    if len(extra)!=1 or extra[0] not in CHANNELS:
-                        raise ValueError('Explicit broadcast channel required')
-                elif extra:
-                    raise ValueError('Channel only for verified clips')
-                key,link = review.source(url)
-                when = datetime.fromisoformat(stamp.replace('Z','+00:00'))
-                if when.tzinfo is None or not end-timedelta(hours=48)<=when<end:
-                    raise ValueError('Outside discovery window')
-                if kind not in ('clip','uncertain','other'):
-                    raise ValueError('Invalid classification')
-                db.execute('INSERT OR IGNORE INTO discovery_hits VALUES(?,?,?,?,?,?,?)',
-                           (run,job,key,link,when.isoformat(),kind,extra[0] if extra else None))
+        if not isinstance(records,list):
+            raise ValueError('Expected a list of observations')
+        if records and isinstance(records[0],dict):
+            if len(records)!=1:
+                raise ValueError('Checkpoint one distinct query at a time')
+            item=records[0]
+            state,hits,stamps=measure.validate(item)
+            job=item['job']
+            jobs=db.execute("""SELECT job FROM discovery_search WHERE run=? AND query=(
+                SELECT query FROM discovery_search WHERE run=? AND job=?)""",(run,run,job)).fetchall()
+            if not jobs:
+                raise ValueError('Unknown search')
+            last=db.execute("""SELECT reason FROM discovery_attempts a JOIN discovery_search s
+                USING(run,job) WHERE run=? AND query=(SELECT query FROM discovery_search
+                WHERE run=? AND job=?) ORDER BY a.id DESC LIMIT 1""",(run,run,job)).fetchone()
+            if last and last[0] not in measure.OK and state in ('sampled','complete'):
+                for row in jobs:
+                    _retry_partial(db,run,row[0],hits)
+            db.execute("""INSERT INTO discovery_attempts(run,job,actor,reason,loaded,outside,missing,stamps)
+                VALUES(?,?,?,?,?,?,?,?)""",(run,job,item['actor'],item['stop'],item['loaded'],
+                item['outside'],item['missing'],json.dumps(stamps)))
+            records=[(row[0],state,hits) for row in jobs]
+        _store(db,run,records)
 
 
+def _retry_partial(db,run,job,hits):
+    # A retry may extend a partial sample but cannot silently erase prior evidence.
+    if not db.execute("""UPDATE discovery_search SET state='pending'
+            WHERE run=? AND job=? AND state='sampled'""",(run,job)).rowcount:
+        return
+    incoming={review.source(h[0])[0]:(datetime.fromisoformat(h[1].replace('Z','+00:00')),
+              h[2],h[3] if len(h)==4 else None) for h in hits}
+    for post,stamp,kind,ch in db.execute("""SELECT post,published,kind,broadcast
+            FROM discovery_hits WHERE run=? AND job=?""",(run,job)):
+        if incoming.get(post)!=(datetime.fromisoformat(stamp),kind,ch):
+            raise ValueError('Retry must preserve previous observations')
+    db.execute('DELETE FROM discovery_hits WHERE run=? AND job=?',(run,job))
+
+
+def observations(data):
+    if not isinstance(data,list) or len(data)!=1 or not isinstance(data[0],dict):
+        raise ValueError('Expected one measured search. See docs/DISCOVERY.md')
+    return data
+
+
+def _store(db,run,records):
+    end = datetime.fromisoformat(db.execute('SELECT ends FROM discovery_runs WHERE id=?',(run,)).fetchone()[0])
+    for job,state,hits in records:
+        if state not in ('sampled','complete','failed','login') or (hits and state in ('failed','login')):
+            raise ValueError('Invalid search status')
+        if db.execute("SELECT 1 FROM discovery_results WHERE run=?",(run,)).fetchone():
+            raise ValueError("Ingest already started. Use a new run")
+        if not db.execute("""UPDATE discovery_search SET state=? WHERE run=? AND job=?
+                          AND state IN ('pending','failed','login')""",(state,run,job)).rowcount:
+            raise ValueError('Unknown or completed job')
+        for url,stamp,kind,*extra in hits:
+            if kind=='clip':
+                if len(extra)!=1 or extra[0] not in CHANNELS:
+                    raise ValueError('Explicit broadcast channel required')
+            elif extra:
+                raise ValueError('Channel only for verified clips')
+            key,link = review.source(url)
+            when = datetime.fromisoformat(stamp.replace('Z','+00:00'))
+            if when.tzinfo is None or not end-timedelta(hours=48)<=when<end:
+                raise ValueError('Outside discovery window')
+            if kind not in ('clip','uncertain','other'):
+                raise ValueError('Invalid classification')
+            db.execute('INSERT OR IGNORE INTO discovery_hits VALUES(?,?,?,?,?,?,?)',
+                       (run,job,key,link,when.isoformat(),kind,extra[0] if extra else None))
 def ingest(db,run):
     if db.execute("SELECT 1 FROM discovery_search WHERE run=? AND state='pending'",(run,)).fetchone():
         raise ValueError("Finish all search jobs before ingest")
@@ -126,7 +173,7 @@ def coverage(db,run):
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser()
-    p.add_argument('action',choices=['plan','record','ingest','show'])
+    p.add_argument('action',choices=['plan','record','ingest','show','probe'])
     p.add_argument('run',nargs='?',type=int)
     args=p.parse_args()
     db=review.connect()
@@ -140,12 +187,15 @@ def main():
     if not db.execute('SELECT 1 FROM discovery_runs WHERE id=?',(run,)).fetchone():
         p.error('Unknown run')
     if args.action=='record':
-        record(db,run,json.load(sys.stdin))
+        record(db,run,observations(json.load(sys.stdin)))
+    if args.action=='probe':
+        data=json.load(sys.stdin)
+        measure.probe(db,run,data['actor'],data['passed'])
     if args.action=='ingest':
         ingest(db,run)
         review.report(db)
     result=dict(run=run,ends=db.execute('SELECT ends FROM discovery_runs WHERE id=?',(run,)).fetchone()[0],
-                coverage=coverage(db,run))
+                coverage=coverage(db,run),depth=measure.summary(db,run))
     if args.action in ('plan','show'):
         result['jobs']=[dict(r) for r in db.execute('SELECT * FROM discovery_search WHERE run=?',(run,))]
     print(json.dumps(result,ensure_ascii=False))

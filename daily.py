@@ -55,6 +55,7 @@ def begin(db,now):
 def advance(db,run,records=None):
     if not db.execute('SELECT 1 FROM daily_runs WHERE run=?',(run,)).fetchone():
         raise ValueError('Not a daily run')
+    collect.init(db)
     if records is not None:
         collect.record(db,run,records)
     pending=[dict(r) for r in db.execute("""SELECT job,query,channel FROM discovery_search
@@ -64,11 +65,12 @@ def advance(db,run,records=None):
     counts=dict(db.execute('SELECT state,count(*) FROM discovery_results WHERE run=? GROUP BY state',(run,)))
     coverage=collect.coverage(db,run)
     missing=sum(ch['searches'].get(k,0) for ch in coverage.values() for k in ('login','failed'))
-    state=('waiting_for_browser' if pending else 'partial' if missing or counts.get('failed') or counts.get('conflict')
+    depth=collect.measure.summary(db,run)
+    state=('waiting_for_browser' if pending else 'partial' if missing or depth['gaps'] or counts.get('failed') or counts.get('conflict')
            else 'collected')
     ends=db.execute('SELECT ends FROM discovery_runs WHERE id=?',(run,)).fetchone()[0]
     return dict(run=run,ends=ends,collection=state,pending=pending,coverage=coverage,
-                search_failures=missing,results=counts)
+                depth=depth,search_failures=missing,results=counts)
 
 
 def main():
@@ -89,7 +91,7 @@ def main():
     db=review.connect()
     run=args.resume if args.resume is not None else begin(db,datetime.now(timezone.utc))
     before={r[0] for r in db.execute('SELECT id FROM cases')}
-    records=json.loads(args.observations.read_text()) if args.observations else None
+    records=collect.observations(json.loads(args.observations.read_text())) if args.observations else None
     summary=advance(db,run,records)
     manual=subprocess.run([sys.executable,str(review.ROOT/'review.py'),'batch',str(review.ROOT/'inbox.txt')],
                           stdout=sys.stderr)

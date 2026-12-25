@@ -73,3 +73,64 @@ class Discovery(unittest.TestCase):
             self.assertEqual(mock.call_count,1)
         row=coverage(self.db,1)[12]
         self.assertEqual((row['duplicates'],row['uncertain'],row['new_cases']),(1,1,0))
+
+    def test_probe_retry_shared_query(self):
+        from discovery import measure
+        run=plan(self.db,self.end,{'12':['shared'],'13':['shared'],'14':[]})
+        measure.probe(self.db,run,'collector',[])
+        measure.probe(self.db,run,'operator',list(measure.STEPS))
+        first=dict(job='12-5',actor='collector',stop='browser',loaded=None,outside=0,missing=0,hits=[])
+        record(self.db,run,[first])
+        depth=measure.summary(self.db,run)
+        self.assertEqual(depth['probes'],dict(collector='browser',operator='ok'))
+        self.assertEqual(depth['gaps'],1)
+        self.assertEqual(depth['unique_queries'],16)
+        self.assertIsNone(coverage(self.db,run)[12]['posts'])
+        second=dict(first,actor='operator',stop='end',loaded=2,outside=1,hits=[self.hit+['verified']])
+        record(self.db,run,[second])
+        with self.assertRaises(ValueError):
+            record(self.db,run,[second])
+        depth=measure.summary(self.db,run)
+        self.assertEqual((depth['gaps'],depth['retries'],depth['measured']),(0,1,1))
+        row=next(q for q in depth['queries'] if len(q['jobs'])==2)
+        self.assertEqual(row['states'],['complete','complete'])
+        self.assertEqual(row['attempts'][1]['times'],{'verified':1})
+        self.assertEqual(row['attempts'][1]['checked'],2)
+        self.assertIn('הוצלבו 1',measure.render(depth))
+        self.assertEqual(coverage(self.db,run)[12]['clips'],1)
+
+    def test_depth_guards(self):
+        from discovery import measure
+        item=dict(job='12-0',actor='operator',stop='end',loaded=1,outside=0,missing=0,
+                  hits=[self.hit+['post']])
+        for changes in [dict(stop='limit'),dict(loaded=2),dict(missing=1,loaded=2),
+                        dict(loaded=True),dict(stop='empty'),dict(hits=[self.hit+['result']]),
+                        dict(hits=[self.hit+['age']]),dict(loaded=2,hits=item['hits']*2),
+                        dict(hits=[[self.hit[0],self.end.isoformat(),'other','result']])]:
+            with self.assertRaises(ValueError):
+                record(self.db,1,[dict(item,**changes)])
+        self.assertEqual(measure.summary(self.db,1)['measured'],0)
+        self.assertEqual(coverage(self.db,1)[12]['searches'],{'pending':5})
+        record(self.db,1,[dict(item,stop='stalled',loaded=6)])
+        self.assertEqual(measure.summary(self.db,1)['gaps'],1)
+        self.assertFalse(coverage(self.db,1)[12]['complete'])
+        with self.assertRaisesRegex(ValueError,'preserve'):
+            record(self.db,1,[dict(item,stop='empty',loaded=0,hits=[])])
+        self.assertEqual(coverage(self.db,1)[12]['clips'],1)
+        record(self.db,1,[item])
+        self.assertEqual(measure.summary(self.db,1)['gaps'],0)
+
+    def test_reopen_after_checkpoint(self):
+        from discovery import measure
+        item=dict(job='12-0',actor='operator',stop='limit',loaded=13,outside=1,missing=0,
+                  hits=[[f'https://x.com/a/status/{i}',self.hit[1],'other','result'] for i in range(10)])
+        record(self.db,1,[item])
+        self.db.close()
+        db=review.connect()
+        self.addCleanup(db.close)
+        init(db)
+        depth=measure.summary(db,1)
+        self.assertEqual(depth['queries'][0]['attempts'][0]['checked'],11)
+        self.assertEqual(depth['queries'][0]['states'],['sampled'])
+        self.assertEqual(depth['measured'],1)
+        self.assertEqual(coverage(db,1)[12]['searches']['pending'],4)

@@ -66,12 +66,16 @@ class TestReview(unittest.TestCase):
         self.assertTrue((audit/'task.md').read_text().startswith(blind.boundary('audit')))
 
     def test_stop_locks_run(self):
-        for reason in ('exposed','unavailable'):
+        for reason in ('exposed','unavailable','context','inherited_context','unexpected'):
             token,paths=blind.prepare(self.db,self.cid)
             with self.assertRaisesRegex(ValueError,'Stopped'):
                 blind.record(token,'observe',dict(stop=reason),'one')
             with self.assertRaisesRegex(ValueError,'Stopped'):
                 blind.prompt(token,'assess')
+            stop=blind.read(blind.location(token)/'stopped.json')
+            self.assertEqual(stop['response'],dict(stop=reason))
+            if reason in ('context','inherited_context'):
+                self.assertEqual(stop['reason'],'exposed')
             with self.assertRaisesRegex(ValueError,'Stopped'):
                 blind.record(token,'assess',{},'two')
             self.assertFalse((blind.location(token)/'observe.answer').exists())
