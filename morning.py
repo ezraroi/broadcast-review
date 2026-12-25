@@ -20,6 +20,8 @@ def briefing(db, cid=None):
             continue
         info = json.loads(row['review'])
         item = {k: row[k] for k in ('id', 'channel', 'state', 'color', 'created')}
+        if row['state'] in ('submitted','answered'):
+            item['complaint_number']=row['complaint_number'] if 'complaint_number' in row.keys() else None
         item.update(subject_channel=info.get('subject_channel',row['channel']),title=info.get('title'), needs_review=not info,
                     question=info.get('missing'), seconds=row['seconds'])
         item['next']=review.next_step(row,info)

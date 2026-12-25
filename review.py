@@ -45,6 +45,8 @@ def connect():
     CREATE TABLE IF NOT EXISTS attempts(
       source TEXT PRIMARY KEY, channel INTEGER, at TEXT, error TEXT);
     """)
+    if 'complaint_number' not in {col['name'] for col in db.execute('PRAGMA table_info(cases)')}:
+        db.execute('ALTER TABLE cases ADD COLUMN complaint_number TEXT')
     return db
 
 def source(url):
@@ -223,6 +225,23 @@ def decide(db,cid,action,note):
         db.execute('UPDATE cases SET state=? WHERE id=?',(action,cid))
         db.execute('INSERT INTO history VALUES(?,?,?,?)',(cid,now(),action,note))
 
+def record_reference(db,cid,number):
+    if not re.fullmatch(r'[0-9]+',number):
+        raise ValueError('Expected a numeric complaint number')
+    with db:
+        updated=db.execute("""UPDATE cases SET complaint_number=?
+            WHERE id=? AND state IN ('submitted','answered') AND complaint_number IS NULL""",
+            (number,cid))
+        if not updated.rowcount:
+            row=case(db,cid)
+            if row['complaint_number']==number:
+                return
+            if row['complaint_number'] is not None:
+                raise ValueError('Case already has a different complaint number')
+            raise ValueError('Record submission before adding a complaint number')
+        db.execute('INSERT INTO history VALUES(?,?,?,?)',(cid,now(),'reference',number))
+
+
 PRIORITY={'focus':'האזנה ממוקדת','disputed':'קריאות שונות','unclear':'התמלול לא ברור','routine':'ללא מוקד בולט'}
 
 STAGES = {'routine':'ללא מוקד פעיל','continuity':'בירור רציפות השמע','screen':'ממתין לבדיקה ראשונה','editorial_review':'בדיקת אחריות המשדר',
@@ -356,6 +375,8 @@ def report(db, snapshot_run=None):
         status = STAGES[stages[cid]]
         decision = STATES[row["state"]] if stages[cid] in ('human','ready','follow_up') else ('טרם ניתנה המלצה' if not r else 'אין צורך בהחלטה כעת')
         page.append(f'<article id="case-{cid}" class="{c}"><section><b>{status}</b>　·　{decision}　·　מזהה {cid}</section>')
+        if row['complaint_number']:
+            page.append(f'<p>מספר פנייה <bdi>{esc(row["complaint_number"])}</bdi></p>')
         if r.get('subject_channel',row['channel']) != row['channel']:
             page.append(f'<b>שידור המקור הנבדק · ערוץ {int(r["subject_channel"])}　|　הקטע נאסף מתוך דיון בערוץ {row["channel"]}</b>')
         page.append(f'<h2>תיעוד מערוץ {row["channel"]}　·　{esc(r.get("title","ממתין לבדיקה ראשונה"))}</h2>')
@@ -443,6 +464,8 @@ def report(db, snapshot_run=None):
         page.append(f'<details><summary>תמלול מכונה לא מאומת · {esc(row["engine"] or "לא תועד")}</summary><pre>{esc(draft)}</pre></details>')
         page.append('<details><summary>היסטוריית טיפול</summary>')
         for at,act,note in db.execute('SELECT at,action,note FROM history WHERE case_id=? ORDER BY rowid',(cid,)):
+            if act=='reference':
+                act='נרשם מספר פנייה'
             if act=='review':
                 note=json.loads(note)['finding']
             page.append(f'<p>{at[:16]} · {esc(STATES.get(act,act))} · {esc(note)}</p>')
@@ -478,6 +501,9 @@ def main():
     t.add_argument('id',type=int)
     t.add_argument('action',choices=['approved','declined','submitted','answered'])
     t.add_argument('note')
+    ref=cmds.add_parser('reference')
+    ref.add_argument('id',type=int)
+    ref.add_argument('number')
     cmds.add_parser('report')
     args=p.parse_args()
     db=connect()
@@ -509,6 +535,8 @@ def main():
         review(db,args.id,json.loads(args.file.read_text()))
     elif args.cmd=='decision':
         decide(db,args.id,args.action,args.note)
+    elif args.cmd=='reference':
+        record_reference(db,args.id,args.number)
     print(report(db))
     db.close()
     return int(errors>0)

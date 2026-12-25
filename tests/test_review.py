@@ -314,3 +314,24 @@ class TestReview(unittest.TestCase):
         page=r.report(self.db).read_text()
         self.assertIn('הנוסח שאושר לפני ההגשה',page)
         self.assertNotIn('טופס הנציבות',page)
+
+    def test_complaint_number_is_not_an_answer(self):
+        import morning
+        with self.assertRaises(ValueError):
+            r.record_reference(self.db,self.cid,'00123')
+        self.complete_run()
+        r.review(self.db,self.cid,self.green)
+        for state in ('approved','submitted'):
+            r.decide(self.db,self.cid,state,'test')
+        for _ in range(2):
+            r.record_reference(self.db,self.cid,'00123')
+        for invalid in ('','123','abc'):
+            with self.assertRaises(ValueError):
+                r.record_reference(self.db,self.cid,invalid)
+        item=morning.briefing(self.db,self.cid)['cases'][0]
+        self.assertEqual((item['state'],item['next'],item['complaint_number']),
+                         ('submitted','follow_up','00123'))
+        self.assertEqual(sum(x['action']=='reference' for x in item['history']),1)
+        self.assertIn('מספר פנייה <bdi>00123</bdi>',r.report(self.db).read_text())
+        r.decide(self.db,self.cid,'answered','test')
+        self.assertEqual(r.case(self.db,self.cid)['complaint_number'],'00123')
