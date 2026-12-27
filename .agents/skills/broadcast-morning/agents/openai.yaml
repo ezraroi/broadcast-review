@@ -1,0 +1,4 @@
+interface:
+  display_name: "בדיקת שידורים בבוקר"
+  short_description: "בדיקת גישה לאיסוף או הפעלת מחזור בוקר מאושר"
+  default_prompt: "השתמש ב־$broadcast-morning לבדיקת גישה בלבד, ללא חיפוש או קליטה."
